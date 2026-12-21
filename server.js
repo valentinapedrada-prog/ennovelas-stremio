@@ -9,9 +9,9 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.1.0",
+  version: "1.2.0",
   name: "Ennovelas PRO",
-  description: "Catálogo de novelas y episodios de Ennovelas PRO. VidSpeeds como reproductor externo.",
+  description: "Catálogo de Ennovelas PRO con paginación ampliada. Reproducción externa mientras se valida el enlace directo.",
   resources: ["catalog", "meta", "stream"],
   types: ["series"],
   catalogs: [{
@@ -129,9 +129,22 @@ function postToEpisode(post, fallbackSeriesName) {
   };
 }
 
+async function getAllPosts(search = "") {
+  const all = [];
+  const perPage = 100;
+  // WordPress limits each response to 100 posts. Walk subsequent pages so long
+  // series (and the full catalog) are not silently truncated.
+  for (let page = 1; page <= 20; page++) {
+    const batch = await getPosts({ search, page, perPage });
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    if (batch.length < perPage) break;
+  }
+  return all;
+}
+
 async function findSeriesPosts(name) {
-  const data = await getPosts({ search: name, perPage: 100 });
-  if (!Array.isArray(data)) return [];
+  const data = await getAllPosts(name);
   const wanted = normalize(name);
   return data.filter(post => {
     const info = episodeInfo(post?.title?.rendered);
@@ -145,7 +158,7 @@ async function findSeriesPosts(name) {
 
 async function scrapeCatalog(search = "", skip = 0) {
   // WordPress REST API is used instead of the homepage, which returns HTTP 403 to Render.
-  const posts = await getPosts({ search, perPage: 100 });
+  const posts = await getAllPosts(search);
   if (!Array.isArray(posts)) throw new Error("La API de WordPress no devolvió una lista de entradas.");
 
   const groups = new Map();
