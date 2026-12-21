@@ -9,7 +9,7 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.3.0",
+  version: "1.4.0",
   name: "Ennovelas PRO",
   description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
@@ -28,6 +28,7 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 const cache = new Map();
+const allPostsCache = new Map();
 
 function clean(value = "") {
   return String(value).replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ")
@@ -110,7 +111,34 @@ async function getPosts({ search = "", page = 1, perPage = 100 } = {}) {
 
 function postPoster(post) {
   const media = post?._embedded?.["wp:featuredmedia"]?.[0];
-  return media?.source_url || media?.media_details?.sizes?.medium?.source_url || undefined;
+  const candidates = [
+    media?.media_details?.sizes?.medium?.source_url,
+    media?.source_url,
+    post?.better_featured_image?.source_url,
+    post?.jetpack_featured_media_url,
+    post?.yoast_head_json?.og_image?.[0]?.url,
+    post?.rank_math_twitter_image
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /^https?:\/\//i.test(candidate)) return candidate;
+  }
+
+  // Some WordPress entries have no featured_media but include the poster in
+  // the article body or excerpt. Use the first usable image as a fallback.
+  for (const html of [post?.content?.rendered, post?.excerpt?.rendered]) {
+    if (!html) continue;
+    const $ = cheerio.load(html);
+    const img = $("img").first();
+    const src = img.attr("data-src") || img.attr("data-lazy-src") || img.attr("src")
+      || img.attr("srcset")?.split(",")[0]?.trim().split(/\\s+/)[0];
+    if (src) {
+      try {
+        const absolute = new URL(src, post?.link || BASE).href;
+        if (/^https?:\/\//i.test(absolute)) return absolute;
+      } catch {}
+    }
+  }
+  return undefined;
 }
 
 function postToEpisode(post, fallbackSeriesName) {
@@ -130,16 +158,21 @@ function postToEpisode(post, fallbackSeriesName) {
 }
 
 async function getAllPosts(search = "") {
+  const cacheKey = `all-posts:${normalize(search)}`;
+  const cached = allPostsCache.get(cacheKey);
+  if (cached && Date.now() - cached.time < CACHE_MS) return cached.value;
+
   const all = [];
   const perPage = 100;
-  // WordPress limits each response to 100 posts. Walk subsequent pages so long
-  // series (and the full catalog) are not silently truncated.
+  // Keep the existing complete pagination, but remember the combined result:
+  // catalog and series metadata requests often ask for the same WordPress data.
   for (let page = 1; page <= 100; page++) {
     const batch = await getPosts({ search, page, perPage });
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
     if (batch.length < perPage) break;
   }
+  allPostsCache.set(cacheKey, { time: Date.now(), value: all });
   return all;
 }
 
