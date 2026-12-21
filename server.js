@@ -9,7 +9,7 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.5.2",
+  version: "1.5.3",
   name: "Ennovelas PRO",
   description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
@@ -233,9 +233,57 @@ function findDirectMedia(html, base) {
   return [...found];
 }
 
+async function probeVideoUrl(url, referer = url) {
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "accept": "video/*,application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
+        "range": "bytes=0-0",
+        "referer": referer
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(12000)
+    });
+    const finalUrl = response.url || url;
+    const type = (response.headers.get("content-type") || "").toLowerCase();
+    const disposition = (response.headers.get("content-disposition") || "").toLowerCase();
+    try { await response.body?.cancel(); } catch {}
+    if (response.ok && (/^(video\/|application\/(vnd\.apple\.mpegurl|x-mpegurl))/.test(type) ||
+        /\.mp4(?:[?#]|$)|\.m3u8(?:[?#]|$)/i.test(finalUrl) ||
+        /attachment/.test(disposition) && /\.mp4/i.test(disposition))) {
+      return {url: finalUrl, referer};
+    }
+  } catch (error) {
+    console.warn("video probe", url, error.message);
+  }
+  return null;
+}
+
 async function resolveDirectMedia(url, depth = 0, visited = new Set()) {
   if (depth > 3 || visited.has(url)) return null;
   visited.add(url);
+
+  // Some VidSpeeds pages expose the actual downloadable MP4 at the same
+  // identifier without the "embed-" prefix. Probe the endpoint itself first.
+  const directCandidates = [url];
+  try {
+    const parsed = new URL(url);
+    if (/vidspeeds\./i.test(parsed.hostname)) {
+      const match = parsed.pathname.match(/^\/embed-([^/]+)\.html?$/i);
+      if (match) {
+        const alternate = new URL(parsed.href);
+        alternate.pathname = "/" + match[1] + ".html";
+        directCandidates.unshift(alternate.href);
+      }
+    }
+  } catch {}
+  for (const candidate of directCandidates) {
+    const probed = await probeVideoUrl(candidate, url);
+    if (probed) return probed;
+  }
+
   const html = await getHtml(url, url);
   const media = findDirectMedia(html, url);
   const selected = media.find(x => /\.mp4([?#]|$)/i.test(x)) ||
