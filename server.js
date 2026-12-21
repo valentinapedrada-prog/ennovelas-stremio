@@ -9,9 +9,9 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.2.0",
+  version: "1.3.0",
   name: "Ennovelas PRO",
-  description: "Catálogo de Ennovelas PRO con paginación ampliada. Reproducción externa mientras se valida el enlace directo.",
+  description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
   types: ["series"],
   catalogs: [{
@@ -134,7 +134,7 @@ async function getAllPosts(search = "") {
   const perPage = 100;
   // WordPress limits each response to 100 posts. Walk subsequent pages so long
   // series (and the full catalog) are not silently truncated.
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= 100; page++) {
     const batch = await getPosts({ search, page, perPage });
     if (!Array.isArray(batch) || batch.length === 0) break;
     all.push(...batch);
@@ -244,16 +244,23 @@ async function resolveEpisodePage(url) {
   return manaw;
 }
 
-function extractVidSpeeds(manawUrl) {
+function extractProviders(manawUrl) {
   try {
     const url = new URL(manawUrl);
     const encoded = url.searchParams.get("post");
-    if (!encoded) return null;
+    if (!encoded) return [];
     const json = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-    const embed = String(json.vidspeeds || "").trim();
-    return embed || null;
+    const providers = [
+      ["VidSpeeds", json.vidspeeds],
+      ["UQLoad", json.uqload],
+      ["DS2Play", json.ds2play],
+      ["Youdbox", json.youdbox]
+    ];
+    return providers
+      .map(([name, value]) => ({ name, url: String(value || "").trim() }))
+      .filter(item => /^https?:\/\//i.test(item.url));
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -287,17 +294,17 @@ builder.defineStreamHandler(async ({ id }) => {
     const manaw = await resolveEpisodePage(episodeUrl);
     if (!manaw) return { streams: [] };
 
-    const embed = extractVidSpeeds(manaw);
-    if (!embed) return { streams: [] };
+    const providers = extractProviders(manaw);
+    if (!providers.length) return { streams: [] };
 
-    // VidSpeeds embed is an HTML player page, not a verified direct media URL.
-    // Keep it as an external fallback; native playback needs a direct MP4/HLS URL.
+    // Estos enlaces son páginas de reproductor, no MP4/HLS directos.
+    // Se ofrecen todos como alternativas externas para comprobar cuál funciona.
     return {
-      streams: [{
-        name: "VidSpeeds",
-        title: "Abrir reproductor VidSpeeds",
-        externalUrl: embed
-      }]
+      streams: providers.map(provider => ({
+        name: provider.name,
+        title: `Probar reproductor ${provider.name}`,
+        externalUrl: provider.url
+      }))
     };
   } catch (error) {
     console.error("stream:", error.message);
@@ -342,5 +349,29 @@ app.get("/:resource/:type/:id/:extra?.json", async (req, res) => {
   }
 });
 
-app.get("/", (_req, res) => res.redirect("/manifest.json"));
+
+// Diagnóstico: permite comprobar cuántos episodios devuelve WordPress para una novela.
+app.get("/test-series", async (req, res) => {
+  try {
+    const name = clean(req.query.name || "Hercai");
+    const posts = await getAllPosts(name);
+    const matched = posts.filter(post => {
+      const info = episodeInfo(post?.title?.rendered);
+      return info && normalize(info.seriesName) === normalize(name);
+    });
+    res.json({
+      search: name,
+      wordpressResults: posts.length,
+      matchedEpisodes: matched.length,
+      episodes: matched.map(post => ({
+        number: episodeInfo(post.title.rendered)?.number,
+        title: clean(post.title.rendered),
+        url: post.link
+      }))
+    });
+  } catch (error) {
+    res.status(502).json({ error: error.message });
+  }
+});
+\napp.get("/", (_req, res) => res.redirect("/manifest.json"));
 app.listen(PORT, () => console.log(`Ennovelas Stremio escuchando en ${PORT}`));
