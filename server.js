@@ -9,7 +9,7 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.5.0",
+  version: "1.5.1",
   name: "Ennovelas PRO",
   description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
@@ -440,15 +440,27 @@ builder.defineStreamHandler(async ({ id }) => {
         return null;
       }
     }));
+    // Never hide a provider just because its page does not expose a direct
+    // MP4/HLS URL in static HTML. Keep it selectable as an external fallback.
     return {
-      streams: results.filter(Boolean).map(({provider, media}) => ({
-        name: provider.name,
-        title: "Reproducir con " + provider.name,
-        url: media.url,
-        behaviorHints: {
-          proxyHeaders: {request: {headers: {Referer: media.referer}}}
+      streams: providers.map(provider => {
+        const resolved = results.find(item => item && item.provider.name === provider.name);
+        if (resolved?.media) {
+          return {
+            name: provider.name,
+            title: "Reproducir con " + provider.name,
+            url: resolved.media.url,
+            behaviorHints: {
+              proxyHeaders: {request: {headers: {Referer: resolved.media.referer}}}
+            }
+          };
         }
-      }))
+        return {
+          name: provider.name,
+          title: "Abrir " + provider.name + " (alternativa)",
+          externalUrl: provider.url
+        };
+      })
     };
   } catch (error) {
     console.error("stream:", error.message);
