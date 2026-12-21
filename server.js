@@ -406,5 +406,6 @@ app.get("/test-series", async (req, res) => {
     res.status(502).json({ error: error.message });
   }
 });
-\napp.get("/", (_req, res) => res.redirect("/manifest.json"));
+
+app.get("/", (_req, res) => res.redirect("/manifest.json"));
 app.listen(PORT, () => console.log(`Ennovelas Stremio escuchando en ${PORT}`));
