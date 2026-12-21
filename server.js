@@ -9,7 +9,7 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.4.0",
+  version: "1.5.0",
   name: "Ennovelas PRO",
   description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
@@ -29,6 +29,7 @@ const manifest = {
 const builder = new addonBuilder(manifest);
 const cache = new Map();
 const allPostsCache = new Map();
+const pageCache = new Map();
 
 function clean(value = "") {
   return String(value).replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ")
@@ -141,6 +142,97 @@ function postPoster(post) {
   return undefined;
 }
 
+
+async function getHtml(url, referer = BASE) {
+  const cached = pageCache.get(url);
+  if (cached && Date.now() - cached.time < CACHE_MS) return cached.html;
+  const response = await fetch(url, {
+    headers: {
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+      "accept": "text/html,application/xhtml+xml,*/*",
+      "accept-language": "es-ES,es;q=0.9,en;q=0.8",
+      "referer": referer
+    },
+    redirect: "follow",
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const html = await response.text();
+  pageCache.set(url, {time:Date.now(), html});
+  return html;
+}
+
+async function resolvePoster(post) {
+  const direct = postPoster(post);
+  if (direct || !post?.link) return direct;
+  try {
+    const html = await getHtml(post.link);
+    const $ = cheerio.load(html);
+    const candidates = [
+      $('meta[property="og:image"]').attr("content"),
+      $('meta[name="twitter:image"]').attr("content"),
+      $('meta[property="twitter:image"]').attr("content"),
+      $("article img").first().attr("data-src"),
+      $("article img").first().attr("src")
+    ];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const url = new URL(candidate, post.link).href;
+      if (/^https?:\/\//i.test(url)) return url;
+    }
+  } catch (error) {
+    console.warn("poster", post.link, error.message);
+  }
+  return undefined;
+}
+
+function findDirectMedia(html, base) {
+  const $ = cheerio.load(html);
+  const found = new Set();
+  const add = value => {
+    if (!value) return;
+    value = value.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+    try {
+      const url = new URL(value, base).href;
+      if (/^https?:\/\//i.test(url) && /\.(mp4|m3u8)([?#]|$)/i.test(url)) found.add(url);
+    } catch {}
+  };
+  $("video[src], video source[src], source[src]").each((_, el) => add($(el).attr("src")));
+  for (const re of [
+    /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:mp4|m3u8)(?:\?[^"'\\\s<>]*)?/gi,
+    /(?:file|src|source)\s*[:=]\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/gi
+  ]) {
+    let m;
+    while ((m = re.exec(html)) !== null) add(m[1] || m[0]);
+  }
+  return [...found];
+}
+
+async function resolveDirectMedia(url, depth = 0, visited = new Set()) {
+  if (depth > 2 || visited.has(url)) return null;
+  visited.add(url);
+  const html = await getHtml(url, url);
+  const media = findDirectMedia(html, url);
+  const selected = media.find(x => /\.mp4([?#]|$)/i.test(x)) || media[0];
+  if (selected) return {url:selected, referer:url};
+  if (depth >= 2) return null;
+  const $ = cheerio.load(html);
+  const frames = [];
+  $("iframe[src]").each((_, el) => {
+    try {
+      const frame = new URL($(el).attr("src"), url).href;
+      if (/^https?:\/\//i.test(frame) && !visited.has(frame)) frames.push(frame);
+    } catch {}
+  });
+  for (const frame of frames.slice(0, 3)) {
+    try {
+      const result = await resolveDirectMedia(frame, depth + 1, visited);
+      if (result) return result;
+    } catch {}
+  }
+  return null;
+}
+
 function postToEpisode(post, fallbackSeriesName) {
   const title = clean(post?.title?.rendered);
   const info = episodeInfo(title);
@@ -210,11 +302,24 @@ async function scrapeCatalog(search = "", skip = 0) {
         website: post.link
       });
     } else if (!groups.get(key).poster) {
-      groups.get(key).poster = postPoster(post);
+      groups.get(key).poster = await resolvePoster(post);
     }
   }
 
-  return [...groups.values()].slice(skip, skip + 100);
+  const selected = [...groups.values()].slice(skip, skip + 100);
+  let index = 0;
+  await Promise.all(Array.from({length:4}, async () => {
+    while (index < selected.length) {
+      const item = selected[index++];
+      if (item.poster) continue;
+      const post = posts.find(p => {
+        const info = episodeInfo(p?.title?.rendered);
+        return info && normalize(info.seriesName) === normalize(item.name);
+      });
+      if (post) item.poster = await resolvePoster(post);
+    }
+  }));
+  return selected;
 }
 
 async function scrapeMeta(name, id) {
@@ -322,21 +427,27 @@ builder.defineMetaHandler(async ({ id }) => {
 builder.defineStreamHandler(async ({ id }) => {
   try {
     const episodeUrl = decodeEpisodeId(id);
-    if (!episodeUrl || !episodeUrl.startsWith(`${BASE}/`)) return { streams: [] };
-
+    if (!episodeUrl || !episodeUrl.startsWith(BASE + "/")) return { streams: [] };
     const manaw = await resolveEpisodePage(episodeUrl);
     if (!manaw) return { streams: [] };
-
     const providers = extractProviders(manaw);
-    if (!providers.length) return { streams: [] };
-
-    // Estos enlaces son páginas de reproductor, no MP4/HLS directos.
-    // Se ofrecen todos como alternativas externas para comprobar cuál funciona.
+    const results = await Promise.all(providers.map(async provider => {
+      try {
+        const media = await resolveDirectMedia(provider.url);
+        return media ? {provider, media} : null;
+      } catch (error) {
+        console.warn("extractor", provider.name, error.message);
+        return null;
+      }
+    }));
     return {
-      streams: providers.map(provider => ({
+      streams: results.filter(Boolean).map(({provider, media}) => ({
         name: provider.name,
-        title: `Probar reproductor ${provider.name}`,
-        externalUrl: provider.url
+        title: "Reproducir con " + provider.name,
+        url: media.url,
+        behaviorHints: {
+          proxyHeaders: {request: {headers: {Referer: media.referer}}}
+        }
       }))
     };
   } catch (error) {
