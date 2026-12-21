@@ -9,7 +9,7 @@ const CACHE_MS = 10 * 60 * 1000;
 
 const manifest = {
   id: "org.ennovelas.pro",
-  version: "1.5.1",
+  version: "1.5.2",
   name: "Ennovelas PRO",
   description: "Catálogo de Ennovelas PRO con varios reproductores alternativos.",
   resources: ["catalog", "meta", "stream"],
@@ -190,45 +190,73 @@ function findDirectMedia(html, base) {
   const $ = cheerio.load(html);
   const found = new Set();
   const add = value => {
-    if (!value) return;
-    value = value.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+    if (!value || typeof value !== "string") return;
+    let candidate = value.trim().replace(/\\\//g, "/").replace(/&amp;/g, "&")
+      .replace(/\\u0026/gi, "&").replace(/\\u003d/gi, "=").replace(/&#038;/g, "&");
+    try { candidate = decodeURIComponent(candidate); } catch {}
     try {
-      const url = new URL(value, base).href;
-      if (/^https?:\/\//i.test(url) && /\.(mp4|m3u8)([?#]|$)/i.test(url)) found.add(url);
+      const url = new URL(candidate, base).href;
+      if (/^https?:\/\//i.test(url) && /\.(?:mp4|m3u8|mpd)(?:[?#]|$)/i.test(url)) found.add(url);
     } catch {}
   };
-  $("video[src], video source[src], source[src]").each((_, el) => add($(el).attr("src")));
-  for (const re of [
-    /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:mp4|m3u8)(?:\?[^"'\\\s<>]*)?/gi,
-    /(?:file|src|source)\s*[:=]\s*["']([^"']+\.(?:mp4|m3u8)(?:\?[^"']*)?)["']/gi
-  ]) {
-    let m;
-    while ((m = re.exec(html)) !== null) add(m[1] || m[0]);
-  }
+
+  $("video, source, [data-src], [data-file], [data-video], [data-hls], [data-mp4]").each((_, el) => {
+    const node = $(el);
+    for (const key of ["src", "data-src", "data-file", "data-video", "data-hls", "data-mp4", "href"]) {
+      add(node.attr(key));
+    }
+  });
+
+  const patterns = [
+    /https?:\\?\/\\?\/[^"'\\\s<>]+?\.(?:mp4|m3u8|mpd)(?:\?[^"'\\\s<>]*)?/gi,
+    /(?:file|src|source|hls|mp4|url|video_url|contentUrl)\s*[:=]\s*["']([^"']+?\.(?:mp4|m3u8|mpd)(?:\?[^"']*)?)["']/gi,
+    /["'](?:file|src|source|hls|mp4|url|video_url|contentUrl)["']\s*:\s*["']([^"']+)["']/gi
+  ];
+  const scan = text => {
+    for (const re of patterns) {
+      let match;
+      while ((match = re.exec(text)) !== null) add(match[1] || match[0]);
+    }
+  };
+  scan(html);
+
+  $("script").each((_, el) => {
+    const body = $(el).html() || "";
+    scan(body);
+    const encoded = body.match(/(?:atob|base64_decode)\s*\(\s*["']([A-Za-z0-9+/=]{40,})["']\s*\)/g) || [];
+    for (const item of encoded) {
+      const payload = item.match(/["']([A-Za-z0-9+/=]{40,})["']/)?.[1];
+      if (!payload) continue;
+      try { scan(Buffer.from(payload, "base64").toString("utf8")); } catch {}
+    }
+  });
   return [...found];
 }
 
 async function resolveDirectMedia(url, depth = 0, visited = new Set()) {
-  if (depth > 2 || visited.has(url)) return null;
+  if (depth > 3 || visited.has(url)) return null;
   visited.add(url);
   const html = await getHtml(url, url);
   const media = findDirectMedia(html, url);
-  const selected = media.find(x => /\.mp4([?#]|$)/i.test(x)) || media[0];
+  const selected = media.find(x => /\.mp4([?#]|$)/i.test(x)) ||
+    media.find(x => /\.m3u8([?#]|$)/i.test(x)) || media[0];
   if (selected) return {url:selected, referer:url};
-  if (depth >= 2) return null;
+  if (depth >= 3) return null;
   const $ = cheerio.load(html);
   const frames = [];
-  $("iframe[src]").each((_, el) => {
+  $("iframe[src], frame[src]").each((_, el) => {
     try {
       const frame = new URL($(el).attr("src"), url).href;
       if (/^https?:\/\//i.test(frame) && !visited.has(frame)) frames.push(frame);
     } catch {}
   });
-  for (const frame of frames.slice(0, 3)) {
+  for (const frame of frames.slice(0, 5)) {
     try {
       const result = await resolveDirectMedia(frame, depth + 1, visited);
       if (result) return result;
-    } catch {}
+    } catch (error) {
+      console.warn("iframe extractor", frame, error.message);
+    }
   }
   return null;
 }
